@@ -2,6 +2,8 @@ module github.com/TheseusInstitute/tf-hindsight
 
 go 1.27.1
 
+toolchain go1.27.5
+
 require (
 	github.com/hashicorp/terraform-plugin-framework v1.19.0
 	github.com/hashicorp/terraform-plugin-go v0.31.0
