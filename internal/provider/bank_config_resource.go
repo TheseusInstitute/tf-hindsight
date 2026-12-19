@@ -76,6 +76,10 @@ func (r *bankConfigResource) ValidateConfig(ctx context.Context, req resource.Va
 		return
 	}
 	for k, v := range cfg.Overrides.Elements() {
+		if err := validateKey(k); err != nil {
+			resp.Diagnostics.AddAttributeError(path.Root("overrides").AtMapKey(k), "Non-canonical override key", err.Error())
+			continue
+		}
 		s, ok := v.(types.String)
 		if !ok || s.IsUnknown() {
 			continue
@@ -167,15 +171,10 @@ func (r *bankConfigResource) Read(ctx context.Context, req resource.ReadRequest,
 		resp.Diagnostics.AddError("Reading bank config failed", err.Error())
 		return
 	}
-	var managed, unmanaged map[string]string
-	if state.Overrides.IsNull() {
-		// Just imported: every override on the bank becomes managed, so the
-		// first plan shows only the keys the configuration disagrees with.
-		managed, unmanaged, err = reconcile(nil, res.Overrides)
-		managed, unmanaged = unmanaged, map[string]string{}
-	} else {
-		managed, unmanaged, err = reconcile(toGoMap(ctx, state.Overrides, &resp.Diagnostics), res.Overrides)
-	}
+	// After an import the managed set is empty (ImportState), so every
+	// override on the bank reads as unmanaged and the first plan only adds
+	// the configured keys. A null map is treated the same way.
+	managed, unmanaged, err := reconcile(toGoMap(ctx, state.Overrides, &resp.Diagnostics), res.Overrides)
 	if err != nil {
 		resp.Diagnostics.AddError("Reading bank config failed", err.Error())
 		return
@@ -213,15 +212,58 @@ func (r *bankConfigResource) Delete(ctx context.Context, req resource.DeleteRequ
 	if len(managed) == 0 {
 		return
 	}
+	bank := state.BankID.ValueString()
+	// A PATCH to a missing bank creates it (MemoryEngine.update_bank_config
+	// calls _ensure_bank_exists), so a bank that is already gone is left
+	// gone. A 404 from the PATCH itself means the config API is disabled
+	// (HINDSIGHT_API_ENABLE_BANK_CONFIG_API) and is reported.
+	if _, err := r.client.GetConfig(ctx, bank); errors.Is(err, client.ErrNotFound) {
+		return
+	} else if err != nil {
+		resp.Diagnostics.AddError("Reading bank config failed", err.Error())
+		return
+	}
 	// Clears only the managed keys; DELETE .../config would clear every
 	// override, including ones another writer owns.
-	_, err := r.client.PatchConfig(ctx, state.BankID.ValueString(), clearPatch(managed))
-	if err != nil && !errors.Is(err, client.ErrNotFound) {
+	if _, err := r.client.PatchConfig(ctx, bank, clearPatch(managed)); err != nil {
 		resp.Diagnostics.AddError("Clearing bank config failed", err.Error())
 	}
 }
 
+// ModifyPlan predicts unmanaged_overrides on an update: the stored
+// unmanaged keys minus any the plan now manages. Keeping the prior value
+// would make tofu reject the apply as inconsistent whenever a key moves
+// from unmanaged to managed, as it does on the first apply after import.
+func (r *bankConfigResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
+		return
+	}
+	var plan, state bankConfigModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	target := path.Root("unmanaged_overrides")
+	if plan.Overrides.IsUnknown() || plan.BankID.IsUnknown() || !plan.BankID.Equal(state.BankID) {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, target, types.MapUnknown(types.StringType))...)
+		return
+	}
+	planned := toGoMap(ctx, plan.Overrides, &resp.Diagnostics)
+	left := map[string]string{}
+	for k, v := range toGoMap(ctx, state.UnmanagedOverrides, &resp.Diagnostics) {
+		if _, ok := planned[k]; !ok {
+			left[k] = v
+		}
+	}
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, target, fromGoMap(left, &resp.Diagnostics))...)
+}
+
+// ImportState starts with no managed keys: every override already on the
+// bank reads as unmanaged, and the first plan writes only the keys the
+// configuration names. Importing never plans to clear anything.
 func (r *bankConfigResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("bank_id"), req.ID)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("overrides"), map[string]string{})...)
 }

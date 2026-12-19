@@ -21,7 +21,38 @@ import (
 const testKey = "s3cret-key-value"
 
 // fake is the slice of Hindsight the provider uses: PUT, DELETE and the
-// config GET and PATCH, with PATCH merging shallowly as Hindsight does.
+// config GET and PATCH. Shapes follow hindsight-api-slim v1.3.1 (the
+// deployed version; each point below also held at v1.0.0 unless it says
+// otherwise):
+//
+//   - Auth: get_request_context in hindsight_api/api/http.py takes the key
+//     from "Authorization: Bearer <key>" (prefix matched case-insensitively)
+//     or a bare "Authorization: <key>".
+//   - GET .../config: api_get_bank_config answers BankConfigResponse
+//     {bank_id, config, overrides}. It is not gated by
+//     HINDSIGHT_API_ENABLE_BANK_CONFIG_API. For a missing bank
+//     MemoryEngine._authorize_bank_config_read calls _require_bank_exists,
+//     which raises a 404 with detail "Bank '<id>' not found".
+//     "overrides" comes from ConfigResolver._load_bank_config.
+//   - PATCH .../config: api_update_bank_config answers 404 when
+//     enable_bank_config_api is off, takes BankConfigUpdate
+//     {"updates": {...}} and answers BankConfigResponse.
+//     MemoryEngine._update_bank_config_authenticated validates, then
+//     creates a missing bank (_ensure_bank_exists). An unknown key or a
+//     value of the wrong type (_validate_config_value_types, new since
+//     v1.0.0) is a 400. ConfigResolver._persist_bank_config merges with
+//     jsonb "||", so a JSON null is stored as a tombstone, and
+//     _active_bank_overrides drops null values, so a cleared key is absent
+//     from "overrides". Keys are stored normalized (normalize_config_key in
+//     config.py: HINDSIGHT_API_ prefix stripped, lowercased, and since
+//     v1.3.1 _RENAMED_CONFIG_KEYS applied); the fake does the same.
+//   - PUT /banks/{id}: api_create_or_update_bank calls
+//     MemoryEngine.update_bank with create_if_missing=True, with
+//     CreateBankRequest.get_config_updates turning enable_observations into
+//     an override; answers BankProfileResponse.
+//   - DELETE /banks/{id}: api_delete_bank answers DeleteResponse.
+//     MemoryEngine.delete_bank treats a bank that was never created as a
+//     no-op reporting zero, so the answer is 200 either way.
 type fake struct {
 	mu      sync.Mutex
 	banks   map[string]map[string]json.RawMessage
@@ -30,16 +61,49 @@ type fake struct {
 }
 
 func newFake(t *testing.T) (*fake, *client.Client) {
+	f, srv := newFakeServer(t)
+	return f, client.New(srv.URL+"/", testKey, srv.Client())
+}
+
+func newFakeServer(t *testing.T) (*fake, *httptest.Server) {
 	f := &fake{banks: map[string]map[string]json.RawMessage{}}
 	srv := httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(srv.Close)
-	return f, client.New(srv.URL+"/", testKey, srv.Client())
+	return f, srv
+}
+
+// set stores an override as the control panel would; null clears it.
+func (f *fake) set(bank, key, value string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.banks[bank][key] = json.RawMessage(value)
+}
+
+// overrides is what GET .../config would answer in "overrides".
+func (f *fake) overrides(bank string) map[string]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := map[string]string{}
+	for k, v := range f.banks[bank] {
+		if string(v) != "null" {
+			out[k] = string(v)
+		}
+	}
+	return out
+}
+
+func (f *fake) has(bank string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.banks[bank]
+	return ok
 }
 
 func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if r.Header.Get("Authorization") != "Bearer "+testKey {
+	auth := r.Header.Get("Authorization")
+	if auth != "Bearer "+testKey && auth != testKey {
 		http.Error(w, `{"detail":"unauthorized"}`, 401)
 		return
 	}
@@ -63,18 +127,14 @@ func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
 			b, _ := json.Marshal(v)
 			over["enable_observations"] = b
 		}
-		_, _ = w.Write([]byte(`{"bank_id":"` + bank + `"}`))
+		_, _ = w.Write([]byte(`{"bank_id":"` + bank + `","name":"` + bank + `","disposition":{"skepticism":3,"literalism":3,"empathy":3},"mission":"","background":""}`))
 	case sub == "" && r.Method == http.MethodDelete:
 		f.deletes++
-		if !exists {
-			http.Error(w, `{"detail":"no bank"}`, 404)
-			return
-		}
 		delete(f.banks, bank)
-		_, _ = w.Write([]byte(`{"success":true}`))
+		_, _ = w.Write([]byte(`{"success":true,"message":"Bank '` + bank + `' and all associated data deleted successfully","deleted_count":0}`))
 	case sub == "config" && r.Method == http.MethodGet:
 		if !exists {
-			http.Error(w, `{"detail":"Bank not found"}`, 404)
+			http.Error(w, `{"detail":"Bank '`+bank+`' not found"}`, 404)
 			return
 		}
 		f.writeConfig(w, bank)
@@ -92,20 +152,26 @@ func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		f.patches = append(f.patches, req.Updates)
 		for k, v := range req.Updates {
-			if string(v) == "null" {
-				delete(over, k)
-			} else {
-				over[k] = v
+			k = strings.ToLower(strings.TrimPrefix(k, "HINDSIGHT_API_"))
+			if n, ok := renamedKeys[k]; ok {
+				k = n
 			}
+			over[k] = v // null stays as a tombstone, as jsonb || keeps it
 		}
 		f.writeConfig(w, bank)
 	default:
-		http.Error(w, `{"detail":"method"}`, 405)
+		http.Error(w, `{"detail":"Method Not Allowed"}`, 405)
 	}
 }
 
 func (f *fake) writeConfig(w http.ResponseWriter, bank string) {
-	b, _ := json.Marshal(map[string]any{"bank_id": bank, "config": map[string]any{}, "overrides": f.banks[bank]})
+	active := map[string]json.RawMessage{}
+	for k, v := range f.banks[bank] {
+		if string(v) != "null" {
+			active[k] = v
+		}
+	}
+	b, _ := json.Marshal(map[string]any{"bank_id": bank, "config": active, "overrides": active})
 	_, _ = w.Write(b)
 }
 
@@ -185,6 +251,17 @@ func TestValidateValue(t *testing.T) {
 	}
 	for _, bad := range []string{`null`, `plain text`, ``, `{"a":`} {
 		if err := validateValue("k", bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func TestValidateKeyRefusesNamesHindsightRewrites(t *testing.T) {
+	if err := validateKey("retain_mission"); err != nil {
+		t.Error(err)
+	}
+	for _, bad := range []string{"HINDSIGHT_API_RETAIN_MISSION", "Retain_Mission", "knowledge_page_default_trigger"} {
+		if validateKey(bad) == nil {
 			t.Errorf("%q accepted", bad)
 		}
 	}
@@ -278,7 +355,7 @@ func TestBankConfigLifecycle(t *testing.T) {
 	if dresp.Diagnostics.HasError() {
 		t.Fatal(dresp.Diagnostics)
 	}
-	if over := f.banks["example-helper"]; len(over) != 1 || string(over["retain_chunk_size"]) != "3000" {
+	if over := f.overrides("example-helper"); len(over) != 1 || over["retain_chunk_size"] != "3000" {
 		t.Fatalf("after delete: %v", over)
 	}
 }
@@ -297,19 +374,35 @@ func TestBankConfigRefusesMissingBank(t *testing.T) {
 	}
 }
 
-func TestImportTakesEveryOverrideAsManaged(t *testing.T) {
+func TestImportManagesNothingUntilConfigured(t *testing.T) {
 	f, c := newFake(t)
 	ctx := context.Background()
 	f.banks["example-helper"] = map[string]json.RawMessage{"reflect_mission": json.RawMessage(`"x"`)}
 	r := &bankConfigResource{client: c}
-	st := schemaOf(t, r)
-	_ = st.Set(ctx, bankConfigModel{ID: types.StringValue("example-helper"), BankID: types.StringValue("example-helper"),
-		Overrides: types.MapNull(types.StringType), UnmanagedOverrides: types.MapNull(types.StringType)})
-	resp := resource.ReadResponse{State: st}
-	r.Read(ctx, resource.ReadRequest{State: st}, &resp)
+	ist := resource.ImportStateResponse{State: schemaOf(t, r)}
+	r.ImportState(ctx, resource.ImportStateRequest{ID: "example-helper"}, &ist)
+	if ist.Diagnostics.HasError() {
+		t.Fatal(ist.Diagnostics)
+	}
+	resp := resource.ReadResponse{State: ist.State}
+	r.Read(ctx, resource.ReadRequest{State: ist.State}, &resp)
 	var got bankConfigModel
 	_ = resp.State.Get(ctx, &got)
-	if len(got.Overrides.Elements()) != 1 || len(got.UnmanagedOverrides.Elements()) != 0 {
+	if got.Overrides.IsNull() || len(got.Overrides.Elements()) != 0 || len(got.UnmanagedOverrides.Elements()) != 1 {
 		t.Fatalf("import read: %v / %v", got.Overrides, got.UnmanagedOverrides)
+	}
+}
+
+func TestConfigDeleteLeavesMissingBankMissing(t *testing.T) {
+	f, c := newFake(t)
+	ctx := context.Background()
+	r := &bankConfigResource{client: c}
+	st := schemaOf(t, r)
+	_ = st.Set(ctx, bankConfigModel{ID: types.StringValue("gone"), BankID: types.StringValue("gone"),
+		Overrides: strMap(t, map[string]string{"retain_mission": `"x"`}), UnmanagedOverrides: strMap(t, nil)})
+	var resp resource.DeleteResponse
+	r.Delete(ctx, resource.DeleteRequest{State: st}, &resp)
+	if resp.Diagnostics.HasError() || f.has("gone") || len(f.patches) != 0 {
+		t.Fatalf("delete on a missing bank: %v, patches %v", resp.Diagnostics, f.patches)
 	}
 }

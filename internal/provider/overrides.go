@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"strings"
 )
 
 // The overrides attribute is a map from a Hindsight config key to that
@@ -47,6 +48,26 @@ func validateValue(key, text string) error {
 	}
 	if v == nil {
 		return fmt.Errorf("overrides[%q] is null; leave the key out to clear it", key)
+	}
+	return nil
+}
+
+// renamedKeys mirrors _RENAMED_CONFIG_KEYS in hindsight_api/config.py
+// (v1.3.1): the old name is accepted on write and stored under the new one.
+var renamedKeys = map[string]string{"knowledge_page_default_trigger": "page_default_trigger"}
+
+// validateKey refuses a key Hindsight would store under another name.
+// normalize_config_key in hindsight_api/config.py (v1.3.1) strips a
+// HINDSIGHT_API_ prefix, lowercases and applies the renames, and GET
+// reports the normalized key, so a key written any other way would never
+// read back and would plan a change on every run.
+func validateKey(key string) error {
+	norm := strings.ToLower(strings.TrimPrefix(key, "HINDSIGHT_API_"))
+	if n, ok := renamedKeys[norm]; ok {
+		norm = n
+	}
+	if norm != key {
+		return fmt.Errorf("overrides key %q is stored by Hindsight as %q; use that name", key, norm)
 	}
 	return nil
 }
